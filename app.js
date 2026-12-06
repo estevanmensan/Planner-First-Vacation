@@ -143,7 +143,68 @@ function render(){
       <svg class="add" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="14" rx="3"/><circle cx="12" cy="13" r="3.5"/><path d="M8.5 6l1.5-2h4l1.5 2"/></svg></button>`;
   }
   $('cal').innerHTML = h;
+  renderTimeline();
 }
+
+/* ---------- Linha do tempo ---------- */
+// Cores dos selos, na ordem em que se repetem: [fundo, texto]
+const TL_CORES = [['#f6a623','#2a1a00'],['#ee7a5a','#2a0f05'],['#d9566b','#fff'],['#b5c34a','#1f2400'],['#3fa3d9','#04202f'],['#47a7b8','#03252b'],['#8b5cf6','#fff']];
+const MES_ABR = 'dez';
+
+function legendaDia(n){
+  const d = dayData(n);
+  if(Array.isArray(d)) return d.map(e=>`${esc(e.h)} ${esc(e.t)}${e.l?` <small>· ${esc(e.l)}</small>`:''}`).join('<br>');
+  if(d==='X') return 'Dia livre';
+  if(d==='?') return 'A definir';
+  return '';
+}
+
+function renderTimeline(){
+  const tl = $('tl'); if(!tl) return;
+  const total = new Date(YEAR,MONTH+1,0).getDate();
+  const todos = $('tlAll').checked;
+  const dias = [];
+  for(let n=1;n<=total;n++){
+    if((photos[n]||[]).length || (todos && dayData(n))) dias.push(n);
+  }
+  if(!dias.length){
+    tl.innerHTML = `<p class="tl-empty">${!user ? 'Entre com sua conta para ver a linha do tempo com as fotos.' : 'Ainda não há fotos neste mês. Adicione fotos aos dias no calendário e elas aparecem aqui.'}</p>`;
+    return;
+  }
+  tl.innerHTML = dias.map((n,i)=>{
+    const [bg,fg] = TL_CORES[i % TL_CORES.length];
+    const ph = photos[n]||[], wd = WD_PT[new Date(YEAR,MONTH,n).getDay()];
+    const circulo = `<span class="tl-circle">${ph.length
+      ? `<img src="${esc(ph[ph.length-1].url)}" alt="" loading="lazy">${ph.length>1?`<span class="tl-more">+${ph.length-1}</span>`:''}`
+      : `<svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="3"/><circle cx="12" cy="13" r="3.5"/><path d="M8.5 6l1.5-2h4l1.5 2"/></svg>`}</span>`;
+    const selo = `<span class="tl-pill">${String(n).padStart(2,'0')} ${MES_ABR}</span>`;
+    const texto = `<span class="tl-txt"><b>${wd}</b>${legendaDia(n) ? `<span>${legendaDia(n)}</span>` : ''}</span>`;
+    const cima = i % 2 === 0;   // alterna: texto+selo em cima / foto em cima
+    return `<button class="tl-item ${cima?'a':'b'}" data-d="${n}" style="--c:${bg};--fg:${fg};--i:${i}"
+        aria-label="${n} de dezembro, ${wd}${ph.length?`, ${ph.length} foto${ph.length>1?'s':''}`:''}">
+      <span class="zone top">${cima ? texto + selo + '<i class="stem s"></i>' : circulo + '<i class="stem l"></i>'}</span>
+      <span class="knot"></span>
+      <span class="zone bot">${cima ? '<i class="stem l"></i>' + circulo : '<i class="stem s"></i>' + selo + texto}</span>
+    </button>`;
+  }).join('');
+}
+
+/* ---------- Abas (calendário / linha do tempo) ---------- */
+function mostrarAba(view){
+  const tl = view === 'timeline';
+  $('viewCal').hidden = tl; $('viewTl').hidden = !tl;
+  $('tabCal').setAttribute('aria-selected', String(!tl));
+  $('tabTl').setAttribute('aria-selected', String(tl));
+  if(tl){ renderTimeline(); $('tlWrap').scrollLeft = 0; }
+}
+document.querySelectorAll('.tabs [data-view]').forEach(b=>b.onclick = ()=>{
+  const v = b.dataset.view;
+  history.replaceState(null, '', v === 'timeline' ? '#timeline' : '#calendario');
+  mostrarAba(v);
+});
+window.addEventListener('hashchange', ()=>mostrarAba(location.hash === '#timeline' ? 'timeline' : 'calendario'));
+$('tlAll').onchange = renderTimeline;
+$('tl').addEventListener('click', e=>{ const b = e.target.closest('.tl-item[data-d]'); if(b) openModal(+b.dataset.d); });
 
 /* ---------- Modal do dia ---------- */
 function openModal(n){
@@ -287,6 +348,7 @@ document.addEventListener('visibilitychange', ()=>{ if(document.hidden) return; 
 
 /* ---------- Início ---------- */
 render();
+mostrarAba(location.hash === '#timeline' ? 'timeline' : 'calendario');
 if(!sb){
   setStatus(configured ? 'Não consegui carregar a biblioteca do Supabase.' : 'Falta configurar o Supabase no arquivo config.js.', 'warn');
 }else{
@@ -294,7 +356,7 @@ if(!sb){
   sb.auth.onAuthStateChange((_ev, session)=>{
     const novo = session ? session.user : null;
     const mudou = (novo && novo.id) !== (user && user.id);
-    user = novo; showAuth(); if(openDay && !editing) renderAgenda();
+    user = novo; showAuth(); renderTimeline(); if(openDay && !editing) renderAgenda();
     if(!user){ photos = {}; render(); setStatus('Entre para ver as fotos.'); }
     else if(mudou) setTimeout(loadPhotos, 0);
   });
