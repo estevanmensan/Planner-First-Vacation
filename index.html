@@ -41,7 +41,7 @@
   <section id="viewTl" role="tabpanel" aria-labelledby="tabTl" hidden>
     <div class="tl-band">
       <div class="tl-head">
-        <h2>Nossa Linha do Tempo de Dezembro</h2>
+        <h2>Linha do tempo de dezembro</h2>
         <label class="tl-opt"><input type="checkbox" id="tlAll"> Mostrar também os dias sem fotos</label>
       </div>
       <div class="tl-wrap" id="tlWrap" tabindex="0" aria-label="Linha do tempo, role para os lados">
@@ -60,9 +60,9 @@
   <div class="mbody">
     <div id="agendaBox"></div>
     <div class="drop" id="drop">
-      <button class="btn" id="pick" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>Adicionar fotos</button>
+      <button class="btn" id="pick" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>Adicionar fotos e vídeos</button>
       <p id="dropHint">ou arraste as imagens para cá</p>
-      <input type="file" id="file" accept="image/*" multiple hidden>
+      <input type="file" id="file" accept="image/*,video/*" multiple hidden>
     </div>
     <div id="confirmBox"></div>
     <div class="gal" id="gal"></div>
@@ -71,6 +71,7 @@
 
 <dialog id="lb" aria-label="Foto ampliada">
   <img id="lbImg" alt="">
+  <video id="lbVid" controls playsinline preload="metadata" hidden></video>
   <div class="bar">
     <button class="btn" id="lbPrev" aria-label="Foto anterior">‹</button>
     <button class="btn ghost" id="lbClose">Fechar</button>
