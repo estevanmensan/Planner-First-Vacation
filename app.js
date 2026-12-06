@@ -51,49 +51,113 @@ const cfg = window.PLANNER_CONFIG || {};
 const configured = cfg.SUPABASE_URL && !cfg.SUPABASE_URL.includes('SEU-PROJETO') && cfg.SUPABASE_KEY && !cfg.SUPABASE_KEY.includes('COLE-AQUI');
 const sb = (configured && window.supabase) ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_KEY) : null;
 
-async function shrink(file){
+// Reduz uma imagem (File/Blob) para no máximo `max` px no lado maior.
+// Sem `falha`, devolve o arquivo original se o navegador não conseguir ler a imagem.
+async function shrink(file, max = 1800, qualidade = .85, falha = file){
   try{
     const bmp = await createImageBitmap(file);
-    const max = 1800, k = Math.min(1, max/Math.max(bmp.width,bmp.height));
+    const k = Math.min(1, max/Math.max(bmp.width,bmp.height));
     const c = document.createElement('canvas');
     c.width = Math.round(bmp.width*k); c.height = Math.round(bmp.height*k);
     c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
-    return await new Promise(r=>c.toBlob(b=>r(b||file),'image/jpeg',.85));
-  }catch(e){ return file; }
+    return await new Promise(r=>c.toBlob(b=>r(b||falha),'image/jpeg',qualidade));
+  }catch(e){ return falha; }
+}
+const MINI_PX = 420;                                   // miniatura usada no calendário, timeline e galeria
+const miniatura = blob => shrink(blob, MINI_PX, .72, null);
+const CACHE_ANO = { cacheControl: '31536000' };       // arquivos nunca mudam: o navegador pode guardar por 1 ano
+
+/* ---------- Links assinados reaproveitados ---------- */
+// O bucket é privado, então cada arquivo precisa de um link assinado.
+// Guardar o link no navegador mantém o endereço igual entre visitas,
+// e assim o navegador reaproveita a imagem que já baixou em vez de baixar de novo.
+const LINK_VALIDADE = 60*60*24*7;                      // 7 dias
+const LINKS_KEY = 'planner-links-v1';
+let links = {};
+try{ links = JSON.parse(localStorage.getItem(LINKS_KEY) || '{}'); }catch(e){ links = {}; }
+async function assinar(paths){
+  const agora = Date.now(), margem = 12*3600*1000;    // renova quando faltar menos de 12h
+  const faltam = [...new Set(paths)].filter(p=>!links[p] || links[p].exp - agora < margem);
+  if(faltam.length){
+    const { data, error } = await sb.storage.from(BUCKET).createSignedUrls(faltam, LINK_VALIDADE);
+    if(error) throw error;
+    data.forEach(s=>{ if(s.signedUrl) links[s.path] = { url:s.signedUrl, exp: agora + LINK_VALIDADE*1000 }; });
+  }
+  // descarta links vencidos e salva
+  for(const p in links) if(links[p].exp < agora) delete links[p];
+  try{ localStorage.setItem(LINKS_KEY, JSON.stringify(links)); }catch(e){}
+  const out = {}; paths.forEach(p=>{ if(links[p]) out[p] = links[p].url; });
+  return out;
 }
 
 async function loadPhotos(){
   if(!sb || !user){ photos = {}; render(); return; }
   setStatus('Carregando fotos…');
-  const { data, error } = await sb.from('fotos').select('id,dia,caminho,criado_em,tipo,capa,duracao').order('criado_em');
+  const { data, error } = await sb.from('fotos').select('id,dia,caminho,criado_em,tipo,capa,duracao,mini').order('criado_em');
   if(error){ setStatus('Não consegui carregar as fotos: ' + error.message, 'warn'); return; }
   const out = {};
   if(data.length){
-    // Links temporários (1 dia) porque o bucket é privado
-    const paths = data.flatMap(r=>r.capa ? [r.caminho, r.capa] : [r.caminho]);
-    const { data: signed, error: e2 } = await sb.storage.from(BUCKET).createSignedUrls(paths, 60*60*24);
-    if(e2){ setStatus('Erro ao gerar links das fotos: ' + e2.message, 'warn'); return; }
-    const urlOf = {}; signed.forEach(s=>{ if(s.signedUrl) urlOf[s.path] = s.signedUrl; });
+    const paths = data.flatMap(r=>[r.caminho, r.capa, r.mini].filter(Boolean));
+    let urlOf;
+    try{ urlOf = await assinar(paths); }
+    catch(e2){ setStatus('Erro ao gerar links das fotos: ' + e2.message, 'warn'); return; }
     data.forEach(r=>{
       if(!urlOf[r.caminho]) return;
       const video = r.tipo === 'video';
-      (out[r.dia] ||= []).push({ id:r.id, caminho:r.caminho, capa:r.capa, tipo:video ? 'video' : 'foto', duracao:r.duracao,
-        url:urlOf[r.caminho], thumb: video ? (urlOf[r.capa] || VIDEO_PH) : urlOf[r.caminho] });
+      (out[r.dia] ||= []).push({ id:r.id, caminho:r.caminho, capa:r.capa, mini:r.mini, tipo:video ? 'video' : 'foto', duracao:r.duracao,
+        url:urlOf[r.caminho],
+        // miniatura para exibir em tamanho pequeno; a foto inteira só é baixada no visualizador
+        thumb: video ? (urlOf[r.capa] || VIDEO_PH) : (urlOf[r.mini] || urlOf[r.caminho]) });
     });
   }
   photos = out;
   setStatus('Fotos salvas online — aparecem em qualquer aparelho', 'ok');
   render(); if(openDay) renderGallery();
+  gerarMiniaturasFaltando(data);
+}
+
+// Fotos enviadas antes das miniaturas existirem: cria a miniatura delas uma única vez
+let gerandoMinis = false;
+async function gerarMiniaturasFaltando(rows){
+  if(gerandoMinis || !rows) return;
+  const faltam = rows.filter(r=>r.tipo !== 'video' && !r.mini);
+  if(!faltam.length) return;
+  gerandoMinis = true;
+  let feitas = 0;
+  for(const r of faltam){
+    try{
+      setStatus(`Criando miniaturas das fotos antigas (${feitas+1} de ${faltam.length})…`);
+      const urls = await assinar([r.caminho]);
+      const resp = await fetch(urls[r.caminho]); if(!resp.ok) continue;
+      const mini = await miniatura(await resp.blob()); if(!mini) continue;
+      const miniPath = r.caminho.replace(/\.[^./]+$/, '') + '-mini.jpg';
+      const up = await sb.storage.from(BUCKET).upload(miniPath, mini, { contentType:'image/jpeg', ...CACHE_ANO });
+      if(up.error && !/exist/i.test(up.error.message || '')) continue;   // "já existe" = sobrou de uma tentativa anterior
+      const upd = await sb.from('fotos').update({ mini: miniPath }).eq('id', r.id);
+      if(upd.error){ console.warn('mini:', upd.error.message); break; }   // provavelmente falta rodar o SQL
+      feitas++;
+    }catch(e){ console.warn('mini:', e); }
+  }
+  gerandoMinis = false;
+  if(feitas) loadPhotos();
+  else setStatus('Fotos salvas online — aparecem em qualquer aparelho', 'ok');
 }
 
 async function addPhoto(dia, file){
   const blob = await shrink(file);
   const ext = blob.type === 'image/jpeg' ? 'jpg' : (file.name.split('.').pop() || 'jpg').toLowerCase();
   const caminho = `dia-${dia}/${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-  const up = await sb.storage.from(BUCKET).upload(caminho, blob, { contentType: blob.type || 'image/jpeg' });
+  const up = await sb.storage.from(BUCKET).upload(caminho, blob, { contentType: blob.type || 'image/jpeg', ...CACHE_ANO });
   if(up.error) throw up.error;
-  const ins = await sb.from('fotos').insert({ dia, caminho });
-  if(ins.error){ await sb.storage.from(BUCKET).remove([caminho]); throw ins.error; }
+  let miniPath = null;
+  const mini = await miniatura(blob);
+  if(mini){
+    miniPath = caminho.replace(/\.[^./]+$/, '') + '-mini.jpg';
+    const upm = await sb.storage.from(BUCKET).upload(miniPath, mini, { contentType:'image/jpeg', ...CACHE_ANO });
+    if(upm.error) miniPath = null;
+  }
+  const ins = await sb.from('fotos').insert({ dia, caminho, mini: miniPath });
+  if(ins.error){ await sb.storage.from(BUCKET).remove([caminho, miniPath].filter(Boolean)); throw ins.error; }
 }
 
 /* ---------- Vídeos ---------- */
@@ -108,7 +172,7 @@ function lerVideo(file){
     v.onloadedmetadata = ()=>{ v.currentTime = Math.min(0.5, (v.duration || 1) / 2); };
     v.onseeked = ()=>{
       try{
-        const max = 900, k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
+        const max = 640, k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
         const c = document.createElement('canvas');
         c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
         c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
@@ -130,12 +194,12 @@ async function addVideo(dia, file){
   const ext = (file.name.split('.').pop() || 'mp4').toLowerCase();
   const caminho = `${base}.${ext}`;
   const tipoMime = file.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4');
-  const up = await sb.storage.from(BUCKET).upload(caminho, file, { contentType: tipoMime });
+  const up = await sb.storage.from(BUCKET).upload(caminho, file, { contentType: tipoMime, ...CACHE_ANO });
   if(up.error) throw up.error;
   let capaPath = null;
   if(capa){
     capaPath = `${base}-capa.jpg`;
-    const upc = await sb.storage.from(BUCKET).upload(capaPath, capa, { contentType:'image/jpeg' });
+    const upc = await sb.storage.from(BUCKET).upload(capaPath, capa, { contentType:'image/jpeg', ...CACHE_ANO });
     if(upc.error) capaPath = null;
   }
   const ins = await sb.from('fotos').insert({ dia, caminho, tipo:'video', capa:capaPath, duracao: isFinite(dur) ? Math.round(dur*10)/10 : null });
@@ -143,7 +207,7 @@ async function addVideo(dia, file){
 }
 
 async function removePhoto(p){
-  const st = await sb.storage.from(BUCKET).remove([p.caminho, p.capa].filter(Boolean));
+  const st = await sb.storage.from(BUCKET).remove([p.caminho, p.capa, p.mini].filter(Boolean));
   if(st.error) throw st.error;
   const del = await sb.from('fotos').delete().eq('id', p.id);
   if(del.error) throw del.error;
