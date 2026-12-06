@@ -22,7 +22,15 @@ const DAYS = {
 
 const $ = id=>document.getElementById(id);
 const esc = s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let photos = {};      // dia -> [{id, caminho, url}]
+let photos = {};      // dia -> [{id, caminho, url, thumb, tipo, duracao}]
+
+// Limites de vídeo: o plano gratuito do Supabase aceita no máximo 50 MB por arquivo
+const VIDEO_MAX_MB = 50;
+const VIDEO_MAX_SEG = 60;
+// Capa genérica para vídeo sem miniatura
+const VIDEO_PH = 'data:image/svg+xml,' + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 160 160'><rect width='160' height='160' fill='#3a2830'/><circle cx='80' cy='80' r='34' fill='#fff' opacity='.9'/><path d='M70 62v36l30-18z' fill='#3a2830'/></svg>");
+const fmtDur = s => `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,'0')}`;
+const playBadge = p => p.tipo === 'video' ? `<span class="vbadge" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12"><path d="M7 5v14l12-7z" fill="currentColor"/></svg>${p.duracao ? fmtDur(p.duracao) : ''}</span>` : '';
 let user = null;
 let openDay = null, lbList = [], lbIdx = 0;
 let custom = {};                       // dia -> {tipo, eventos} salvo no Supabase
@@ -57,15 +65,21 @@ async function shrink(file){
 async function loadPhotos(){
   if(!sb || !user){ photos = {}; render(); return; }
   setStatus('Carregando fotos…');
-  const { data, error } = await sb.from('fotos').select('id,dia,caminho,criado_em').order('criado_em');
+  const { data, error } = await sb.from('fotos').select('id,dia,caminho,criado_em,tipo,capa,duracao').order('criado_em');
   if(error){ setStatus('Não consegui carregar as fotos: ' + error.message, 'warn'); return; }
   const out = {};
   if(data.length){
     // Links temporários (1 dia) porque o bucket é privado
-    const { data: signed, error: e2 } = await sb.storage.from(BUCKET).createSignedUrls(data.map(r=>r.caminho), 60*60*24);
+    const paths = data.flatMap(r=>r.capa ? [r.caminho, r.capa] : [r.caminho]);
+    const { data: signed, error: e2 } = await sb.storage.from(BUCKET).createSignedUrls(paths, 60*60*24);
     if(e2){ setStatus('Erro ao gerar links das fotos: ' + e2.message, 'warn'); return; }
     const urlOf = {}; signed.forEach(s=>{ if(s.signedUrl) urlOf[s.path] = s.signedUrl; });
-    data.forEach(r=>{ if(urlOf[r.caminho]) (out[r.dia] ||= []).push({id:r.id, caminho:r.caminho, url:urlOf[r.caminho]}); });
+    data.forEach(r=>{
+      if(!urlOf[r.caminho]) return;
+      const video = r.tipo === 'video';
+      (out[r.dia] ||= []).push({ id:r.id, caminho:r.caminho, capa:r.capa, tipo:video ? 'video' : 'foto', duracao:r.duracao,
+        url:urlOf[r.caminho], thumb: video ? (urlOf[r.capa] || VIDEO_PH) : urlOf[r.caminho] });
+    });
   }
   photos = out;
   setStatus('Fotos salvas online — aparecem em qualquer aparelho', 'ok');
@@ -82,8 +96,54 @@ async function addPhoto(dia, file){
   if(ins.error){ await sb.storage.from(BUCKET).remove([caminho]); throw ins.error; }
 }
 
+/* ---------- Vídeos ---------- */
+// Lê a duração e tira uma foto de um quadro do vídeo para usar como capa
+function lerVideo(file){
+  return new Promise(resolve=>{
+    const v = document.createElement('video');
+    const src = URL.createObjectURL(file);
+    let fim = false;
+    const sair = (dur, capa)=>{ if(fim) return; fim = true; URL.revokeObjectURL(src); resolve({dur, capa}); };
+    v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = src;
+    v.onloadedmetadata = ()=>{ v.currentTime = Math.min(0.5, (v.duration || 1) / 2); };
+    v.onseeked = ()=>{
+      try{
+        const max = 900, k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+        c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+        c.toBlob(b=>sair(v.duration, b), 'image/jpeg', .8);
+      }catch(e){ sair(v.duration, null); }
+    };
+    v.onerror = ()=>sair(NaN, null);
+    setTimeout(()=>sair(v.duration || NaN, null), 15000);
+  });
+}
+
+async function addVideo(dia, file){
+  if(file.size > VIDEO_MAX_MB * 1024 * 1024)
+    throw new Error(`o vídeo tem ${(file.size/1048576).toFixed(0)} MB, e o limite é ${VIDEO_MAX_MB} MB`);
+  const { dur, capa } = await lerVideo(file);
+  if(dur > VIDEO_MAX_SEG + 0.5)
+    throw new Error(`o vídeo tem ${fmtDur(dur)}, e o limite é ${fmtDur(VIDEO_MAX_SEG)}`);
+  const base = `dia-${dia}/${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  const ext = (file.name.split('.').pop() || 'mp4').toLowerCase();
+  const caminho = `${base}.${ext}`;
+  const tipoMime = file.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4');
+  const up = await sb.storage.from(BUCKET).upload(caminho, file, { contentType: tipoMime });
+  if(up.error) throw up.error;
+  let capaPath = null;
+  if(capa){
+    capaPath = `${base}-capa.jpg`;
+    const upc = await sb.storage.from(BUCKET).upload(capaPath, capa, { contentType:'image/jpeg' });
+    if(upc.error) capaPath = null;
+  }
+  const ins = await sb.from('fotos').insert({ dia, caminho, tipo:'video', capa:capaPath, duracao: isFinite(dur) ? Math.round(dur*10)/10 : null });
+  if(ins.error){ await sb.storage.from(BUCKET).remove([caminho, capaPath].filter(Boolean)); throw ins.error; }
+}
+
 async function removePhoto(p){
-  const st = await sb.storage.from(BUCKET).remove([p.caminho]);
+  const st = await sb.storage.from(BUCKET).remove([p.caminho, p.capa].filter(Boolean));
   if(st.error) throw st.error;
   const del = await sb.from('fotos').delete().eq('id', p.id);
   if(del.error) throw del.error;
@@ -106,14 +166,22 @@ $('loginForm').addEventListener('submit', async e=>{
 $('sair').onclick = ()=>sb.auth.signOut();
 
 /* ---------- Leque de fotos ---------- */
+// "3 fotos", "1 vídeo" ou "4 itens" quando mistura fotos e vídeos
+function rotulo(ph){
+  const v = ph.filter(p=>p.tipo==='video').length, f = ph.length - v;
+  if(!v) return `${f} foto${f>1?'s':''}`;
+  if(!f) return `${v} vídeo${v>1?'s':''}`;
+  return `${ph.length} itens`;
+}
+
 // 1 foto: centralizada com respiro. 2+ fotos: até 4 cartas abertas em leque sobre o rosa do planner.
 function fan(ph){
-  if(ph.length === 1) return `<span class="fan single"><img src="${esc(ph[0].url)}" alt="" loading="lazy"></span>`;
+  if(ph.length === 1) return `<span class="fan single"><img src="${esc(ph[0].thumb)}" alt="" loading="lazy">${ph[0].tipo==='video'?'<span class="vplay"></span>':''}</span>`;
   const shown = ph.slice(-4);                 // as 4 mais recentes
   const n = shown.length, abertura = {2:16, 3:26, 4:34}[n];
   const cards = shown.map((p,i)=>{
     const r = -abertura/2 + i*abertura/(n-1);
-    return `<img class="card" src="${esc(p.url)}" alt="" loading="lazy" style="--r:${r.toFixed(1)}deg;--i:${i}">`;
+    return `<img class="card" src="${esc(p.thumb)}" alt="" loading="lazy" style="--r:${r.toFixed(1)}deg;--i:${i}">`;
   }).join('');
   return `<span class="fan multi">${cards}</span>`;
 }
@@ -133,7 +201,7 @@ function render(){
     if(ph.length){
       // Dia com fotos: as fotos ocupam o quadro e a programação vira uma legenda curta
       const cap = Array.isArray(d) ? d.map(e=>`${esc(e.h)} ${esc(e.t)}`).join(' · ') : '';
-      inner = fan(ph) + (cap ? `<span class="cap">${cap}</span>` : '') + `<span class="count">${ph.length} foto${ph.length>1?'s':''}</span>`;
+      inner = fan(ph) + (cap ? `<span class="cap">${cap}</span>` : '') + `<span class="count">${rotulo(ph)}</span>`;
     }
     else if(d==='X'||d==='?') inner = `<span class="mark">${d}</span>`;
     else if(d) inner = d.map(e=>`<span class="ev">${esc(e.h)} – ${esc(e.t)}${e.l?`<small>Local: ${esc(e.l)}</small>`:''}</span>`).join('');
@@ -175,7 +243,7 @@ function renderTimeline(){
     const [bg,fg] = TL_CORES[i % TL_CORES.length];
     const ph = photos[n]||[], wd = WD_PT[new Date(YEAR,MONTH,n).getDay()];
     const circulo = `<span class="tl-circle">${ph.length
-      ? `<img src="${esc(ph[ph.length-1].url)}" alt="" loading="lazy">${ph.length>1?`<span class="tl-more">+${ph.length-1}</span>`:''}`
+      ? `<img src="${esc(ph[ph.length-1].thumb)}" alt="" loading="lazy">${ph[ph.length-1].tipo==='video'?'<span class="vplay"></span>':''}${ph.length>1?`<span class="tl-more">+${ph.length-1}</span>`:''}`
       : `<svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="3"/><circle cx="12" cy="13" r="3.5"/><path d="M8.5 6l1.5-2h4l1.5 2"/></svg>`}</span>`;
     const selo = `<span class="tl-pill">${String(n).padStart(2,'0')} ${MES_ABR}</span>`;
     const texto = `<span class="tl-txt"><b>${wd}</b>${legendaDia(n) ? `<span>${legendaDia(n)}</span>` : ''}</span>`;
@@ -296,33 +364,48 @@ function renderGallery(){
   $('drop').style.display = user ? '' : 'none';
   if(!user){ $('gal').innerHTML = `<p class="empty" style="grid-column:1/-1">Entre com sua conta para ver e adicionar fotos.</p>`; return; }
   $('gal').innerHTML = list.length
-    ? list.map((p,i)=>`<div class="ph"><img src="${esc(p.url)}" alt="Foto ${i+1} do dia ${openDay}" data-i="${i}"><button data-del="${i}" aria-label="Apagar foto ${i+1}">×</button></div>`).join('')
-    : `<p class="empty" style="grid-column:1/-1">Nenhuma foto neste dia ainda.</p>`;
+    ? list.map((p,i)=>`<div class="ph"><img src="${esc(p.thumb)}" alt="${p.tipo==='video'?'Vídeo':'Foto'} ${i+1} do dia ${openDay}" data-i="${i}">${playBadge(p)}<button data-del="${i}" aria-label="Apagar item ${i+1}">×</button></div>`).join('')
+    : `<p class="empty" style="grid-column:1/-1">Nenhuma foto ou vídeo neste dia ainda.</p>`;
 }
 
 async function addFiles(files){
-  const imgs = [...files].filter(f=>f.type.startsWith('image/') || /\.(heic|heif|jpe?g|png|webp|gif)$/i.test(f.name));
-  if(!imgs.length || !user) return;
+  const ehVideo = f => f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(f.name);
+  const imgs = [...files].filter(f=>ehVideo(f) || f.type.startsWith('image/') || /\.(heic|heif|jpe?g|png|webp|gif)$/i.test(f.name));
+  if(!user) return;
+  if(!imgs.length){ $('dropHint').textContent = 'Formato não reconhecido. Envie imagens (JPG, PNG, HEIC) ou vídeos (MP4, MOV).'; return; }
   const b = $('pick'), dia = openDay; b.disabled = true;
-  let ok = 0, fail = 0;
+  let ok = 0; const erros = [];
   for(const f of imgs){
-    $('dropHint').textContent = `Enviando ${ok+fail+1} de ${imgs.length}…`;
-    try{ await addPhoto(dia, f); ok++; }catch(e){ fail++; console.warn(e); }
+    $('dropHint').textContent = `Enviando ${ok+erros.length+1} de ${imgs.length}${ehVideo(f) ? ' (vídeo, pode demorar)' : ''}…`;
+    try{ ehVideo(f) ? await addVideo(dia, f) : await addPhoto(dia, f); ok++; }
+    catch(e){ console.warn(e); erros.push(`${f.name}: ${e.message || 'não foi possível salvar'}`); }
   }
   b.disabled = false;
-  $('dropHint').textContent = fail ? `${ok} enviada(s), ${fail} não puderam ser salvas.` : 'ou arraste as imagens para cá';
+  $('dropHint').textContent = erros.length ? `${ok} enviado(s). Não enviado: ${erros.join(' · ')}` : DROP_HINT;
   await loadPhotos();
 }
 
 function askDelete(i){
   const p = (photos[openDay]||[])[i]; if(!p) return;
-  $('confirmBox').innerHTML = `<div class="confirm"><span>Apagar esta foto para sempre?</span><button class="btn" id="yesDel">Apagar</button><button class="btn ghost" id="noDel">Cancelar</button></div>`;
+  $('confirmBox').innerHTML = `<div class="confirm"><span>Apagar ${p.tipo==='video'?'este vídeo':'esta foto'} para sempre?</span><button class="btn" id="yesDel">Apagar</button><button class="btn ghost" id="noDel">Cancelar</button></div>`;
   $('yesDel').onclick = async ()=>{ $('confirmBox').innerHTML=''; try{ await removePhoto(p); }catch(e){ setStatus('Não foi possível apagar: ' + e.message,'warn'); } await loadPhotos(); };
   $('noDel').onclick = ()=>{ $('confirmBox').innerHTML=''; };
 }
 
-function showLb(i){ lbList = photos[openDay]||[]; lbIdx = i; $('lbImg').src = lbList[i].url; if(!$('lb').open) $('lb').showModal(); }
-function stepLb(k){ if(!lbList.length) return; lbIdx = (lbIdx+k+lbList.length)%lbList.length; $('lbImg').src = lbList[lbIdx].url; }
+const DROP_HINT = `ou arraste para cá · vídeos até ${VIDEO_MAX_SEG}s e ${VIDEO_MAX_MB} MB`;
+function mostrarItemLb(){
+  const p = lbList[lbIdx], v = $('lbVid'), im = $('lbImg');
+  v.pause();
+  if(p.tipo === 'video'){
+    im.hidden = true; im.removeAttribute('src');
+    v.hidden = false; v.poster = p.thumb !== VIDEO_PH ? p.thumb : ''; v.src = p.url;
+  }else{
+    v.hidden = true; v.removeAttribute('src'); v.load();
+    im.hidden = false; im.src = p.url;
+  }
+}
+function showLb(i){ lbList = photos[openDay]||[]; lbIdx = i; mostrarItemLb(); if(!$('lb').open) $('lb').showModal(); }
+function stepLb(k){ if(!lbList.length) return; lbIdx = (lbIdx+k+lbList.length)%lbList.length; mostrarItemLb(); }
 
 /* ---------- Eventos ---------- */
 $('cal').addEventListener('click', e=>{ const b = e.target.closest('.day[data-d]'); if(b) openModal(+b.dataset.d); });
@@ -340,6 +423,8 @@ $('gal').addEventListener('click', e=>{
   const im = e.target.closest('img[data-i]'); if(im) showLb(+im.dataset.i);
 });
 $('lbClose').onclick = ()=>$('lb').close();
+$('lb').addEventListener('close', ()=>$('lbVid').pause());
+$('dropHint').textContent = DROP_HINT;
 $('lbPrev').onclick = ()=>stepLb(-1);
 $('lbNext').onclick = ()=>stepLb(1);
 $('lb').addEventListener('keydown', e=>{ if(e.key==='ArrowLeft') stepLb(-1); if(e.key==='ArrowRight') stepLb(1); });
